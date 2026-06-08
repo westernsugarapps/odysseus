@@ -77,10 +77,13 @@ def _list_accounts_raw() -> list:
         conn.row_factory = sqlite3.Row
         columns = {r[1] for r in conn.execute("PRAGMA table_info(email_accounts)").fetchall()}
         smtp_security_select = "smtp_security" if "smtp_security" in columns else "'' AS smtp_security"
+        # OAuth column may be absent on databases that predate the migration.
+        auth_type_select = "auth_type" if "auth_type" in columns else "'basic' AS auth_type"
         rows = conn.execute(f"""
             SELECT id, name, is_default, enabled,
                    imap_host, imap_port, imap_user, imap_password, imap_starttls,
-                   smtp_host, smtp_port, {smtp_security_select}, smtp_user, smtp_password, from_address
+                   smtp_host, smtp_port, {smtp_security_select}, smtp_user, smtp_password, from_address,
+                   {auth_type_select}
             FROM email_accounts WHERE enabled = 1
             ORDER BY is_default DESC, created_at ASC
         """).fetchall()
@@ -166,6 +169,8 @@ def _load_config(account: str | None = None) -> dict:
         ),
         "account_id": None,
         "account_name": None,
+        # "basic" (password) or "oauth2" (XOAUTH2 modern auth, e.g. Microsoft 365).
+        "auth_type": "basic",
     }
 
     rows = _list_accounts_raw()
@@ -201,6 +206,10 @@ def _load_config(account: str | None = None) -> dict:
         cfg["smtp_user"] = row["smtp_user"] or cfg["smtp_user"]
         cfg["smtp_password"] = _decrypt(row["smtp_password"]) if row["smtp_password"] else cfg["smtp_password"]
         cfg["from_address"] = row["from_address"] or row["imap_user"] or cfg["from_address"]
+        # OAuth2 accounts authenticate with a token (fetched fresh at connect
+        # time from the shared DB, refreshed as needed); imap/smtp_password are
+        # unused. row may lack the key on a pre-migration DB → default to basic.
+        cfg["auth_type"] = row.get("auth_type") or "basic"
     else:
         # Legacy fallback: settings.json flat keys
         try:
@@ -247,7 +256,15 @@ def _imap_connect(account: str | None = None):
             conn.starttls()
     if getattr(conn, "sock", None):
         conn.sock.settimeout(EMAIL_SOCKET_TIMEOUT)
-    conn.login(cfg["imap_user"], cfg["imap_password"])
+    if (cfg.get("auth_type") or "basic") == "oauth2":
+        # XOAUTH2 modern auth. imaplib base64-encodes the bytes the auth
+        # callback returns, so pass the raw SASL string.
+        from src.email_oauth import get_valid_access_token, xoauth2_string
+        token = get_valid_access_token(cfg["account_id"])
+        auth_bytes = xoauth2_string(cfg["imap_user"], token).encode("ascii")
+        conn.authenticate("XOAUTH2", lambda _challenge: auth_bytes)
+    else:
+        conn.login(cfg["imap_user"], cfg["imap_password"])
     return conn
 
 
@@ -745,7 +762,12 @@ def _read_email_across_accounts(uid=None, message_id=None, folder="INBOX"):
 
 
 def _smtp_ready(cfg: dict) -> bool:
-    return bool(cfg.get("smtp_host") and cfg.get("smtp_user") and cfg.get("smtp_password"))
+    if not (cfg.get("smtp_host") and cfg.get("smtp_user")):
+        return False
+    # OAuth2 accounts have no SMTP password — they authenticate with a token.
+    if (cfg.get("auth_type") or "basic") == "oauth2":
+        return True
+    return bool(cfg.get("smtp_password"))
 
 
 def _resolve_send_config(account=None):
@@ -790,7 +812,12 @@ def _smtp_connect(account=None, cfg=None):
             port,
             timeout=EMAIL_SOCKET_TIMEOUT,
         )
-    if cfg["smtp_user"] and cfg["smtp_password"]:
+    if (cfg.get("auth_type") or "basic") == "oauth2":
+        from src.email_oauth import get_valid_access_token, xoauth2_string
+        token = get_valid_access_token(cfg["account_id"])
+        conn.ehlo()
+        conn.auth("XOAUTH2", lambda _challenge=None: xoauth2_string(cfg["smtp_user"], token))
+    elif cfg["smtp_user"] and cfg["smtp_password"]:
         conn.login(cfg["smtp_user"], cfg["smtp_password"])
     return conn
 
