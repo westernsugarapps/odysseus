@@ -94,7 +94,15 @@ def initialize_managers(base_dir: str, rag_manager=None) -> Dict[str, Any]:
     
     # Initialize model discovery
     model_discovery = ModelDiscovery(DEFAULT_HOST, OPENAI_API_KEY)
-    
+
+    # Auto-provision an Anthropic endpoint from ANTHROPIC_API_KEY (no-op when
+    # unset). Mirrors the OpenAI env convenience for headless/Docker deploys.
+    try:
+        from src.anthropic_seed import seed_anthropic_endpoint
+        seed_anthropic_endpoint()
+    except Exception:
+        logger.exception("Anthropic endpoint seeding failed; continuing startup")
+
     # Load and apply saved API keys
     saved_keys = api_key_manager.load()
     if "brave" in saved_keys:

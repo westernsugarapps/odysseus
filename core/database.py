@@ -324,6 +324,18 @@ class EmailAccount(TimestampMixin, Base):
 
     from_address   = Column(String, default="")
 
+    # Authentication mode. "basic" = IMAP/SMTP username+password (the historical
+    # default). "oauth2" = XOAUTH2 modern auth (e.g. Microsoft 365 / Exchange
+    # Online, which disabled Basic Auth). For oauth2 the imap/smtp_password
+    # columns are unused; credentials live in oauth_tokens instead.
+    auth_type       = Column(String, default="basic")
+    oauth_provider  = Column(String, nullable=True)   # e.g. "microsoft"
+    oauth_tenant    = Column(String, nullable=True)   # Entra tenant id or "common"
+    oauth_client_id = Column(String, nullable=True)   # public-client app id (PKCE)
+    # Fernet-encrypted JSON {access_token, refresh_token, expires_at, scope}
+    # via src/secret_storage.py — same at-rest threat model as imap_password.
+    oauth_tokens    = Column(Text, nullable=True)
+
     __table_args__ = (
         Index('ix_email_accounts_owner_default', 'owner', 'is_default'),
     )
@@ -1622,6 +1634,7 @@ def init_db():
     _migrate_add_crew_member_id()
     _migrate_add_assistant_columns()
     _migrate_add_email_smtp_security()
+    _migrate_add_email_oauth_columns()
     _migrate_seed_email_account()
     _migrate_add_calendar_metadata()
     _migrate_add_calendar_is_utc()
@@ -1751,6 +1764,48 @@ def _migrate_add_email_smtp_security():
         conn.close()
     except Exception as e:
         logging.getLogger(__name__).warning(f"smtp_security migration skipped: {e}")
+
+
+def _migrate_add_email_oauth_columns():
+    """Add OAuth2 (XOAUTH2 modern-auth) columns to email_accounts. Idempotent.
+
+    Needed so Microsoft 365 / Exchange Online accounts — which no longer accept
+    Basic Auth — can authenticate via OAuth. Fresh DBs get these from
+    create_all(); this only patches pre-existing databases.
+    """
+    import sqlite3
+    db_path = DATABASE_URL.replace("sqlite:///", "")
+    if not os.path.exists(db_path):
+        return
+    try:
+        conn = sqlite3.connect(db_path)
+        cursor = conn.execute("PRAGMA table_info(email_accounts)")
+        columns = [row[1] for row in cursor.fetchall()]
+        if columns:
+            adds = [
+                ("auth_type", "TEXT DEFAULT 'basic'"),
+                ("oauth_provider", "TEXT"),
+                ("oauth_tenant", "TEXT"),
+                ("oauth_client_id", "TEXT"),
+                ("oauth_tokens", "TEXT"),
+            ]
+            added = []
+            for name, ddl in adds:
+                if name not in columns:
+                    conn.execute(f"ALTER TABLE email_accounts ADD COLUMN {name} {ddl}")
+                    added.append(name)
+            if added:
+                conn.execute(
+                    "UPDATE email_accounts SET auth_type = 'basic' "
+                    "WHERE auth_type IS NULL OR auth_type = ''"
+                )
+                conn.commit()
+                logging.getLogger(__name__).info(
+                    "Migrated: added email_accounts OAuth columns: %s", ", ".join(added)
+                )
+        conn.close()
+    except Exception as e:
+        logging.getLogger(__name__).warning(f"email oauth columns migration skipped: {e}")
 
 
 def _migrate_encrypt_endpoint_keys():

@@ -248,8 +248,38 @@ def _uid_from_fetch_meta(meta_b: bytes) -> str:
     return m.group(1).decode() if m else ""
 
 
+def _apply_oauth_account_defaults(data: dict) -> None:
+    """For an OAuth2 account, default the provider and auto-fill provider
+    IMAP/SMTP endpoints when the form left them blank. Mutates `data` in place.
+    Currently only Microsoft 365 is supported."""
+    if data.get("auth_type") != "oauth2":
+        return
+    from src import email_oauth
+    if not (data.get("oauth_provider") or "").strip():
+        data["oauth_provider"] = email_oauth.PROVIDER_MICROSOFT
+    # Username defaults to the email address for Microsoft mailboxes.
+    if not (data.get("imap_user") or "").strip() and (data.get("from_address") or "").strip():
+        data["imap_user"] = data["from_address"].strip()
+    if not (data.get("smtp_user") or "").strip():
+        data["smtp_user"] = (data.get("imap_user") or "").strip()
+    if not (data.get("imap_host") or "").strip():
+        data["imap_host"] = email_oauth.IMAP_HOST
+        data["imap_port"] = email_oauth.IMAP_PORT
+        data["imap_starttls"] = False  # port 993 is implicit SSL
+    if not (data.get("smtp_host") or "").strip():
+        data["smtp_host"] = email_oauth.SMTP_HOST
+        data["smtp_port"] = email_oauth.SMTP_PORT
+        data["smtp_security"] = "starttls"  # port 587
+
+
 def _smtp_ready(cfg: dict) -> bool:
-    return bool(cfg.get("smtp_host") and cfg.get("smtp_user") and cfg.get("smtp_password"))
+    if not (cfg.get("smtp_host") and cfg.get("smtp_user")):
+        return False
+    # OAuth2 accounts authenticate with a token (no SMTP password); presence of
+    # a valid token is verified lazily at send time.
+    if (cfg.get("auth_type") or "basic") == "oauth2":
+        return True
+    return bool(cfg.get("smtp_password"))
 
 
 def _resolve_send_config(account_id: str | None = None, owner: str = "") -> dict:
@@ -2958,10 +2988,82 @@ def setup_email_routes():
                     "from_address": r.from_address or "",
                     "has_imap_password": bool(r.imap_password),
                     "has_smtp_password": bool(r.smtp_password),
+                    "auth_type": (getattr(r, "auth_type", "") or "basic"),
+                    "oauth_provider": (getattr(r, "oauth_provider", "") or ""),
+                    "oauth_tenant": (getattr(r, "oauth_tenant", "") or ""),
+                    "oauth_client_id": (getattr(r, "oauth_client_id", "") or ""),
+                    "oauth_connected": bool(getattr(r, "oauth_tokens", "") or ""),
                 })
             return {"accounts": out}
         finally:
             db.close()
+
+    @router.post("/oauth/start")
+    async def email_oauth_start(data: dict, owner: str = Depends(require_owner)):
+        """Begin the Microsoft OAuth flow for an account; returns the consent URL.
+
+        The account must already exist (so tokens can be attached on callback)
+        and carry an oauth_client_id. The browser opens `auth_url` in a popup.
+        """
+        account_id = (data.get("account_id") or "").strip()
+        if not account_id:
+            return {"ok": False, "error": "account_id required"}
+        _assert_owns_account(account_id, owner)
+        from core.database import SessionLocal, EmailAccount
+        from src import email_oauth
+        db = SessionLocal()
+        try:
+            row = db.get(EmailAccount, account_id)
+            if not row:
+                return {"ok": False, "error": "Account not found"}
+            client_id = (row.oauth_client_id or "").strip()
+            tenant = (row.oauth_tenant or "common").strip() or "common"
+            login_hint = (row.from_address or row.imap_user or "").strip()
+        finally:
+            db.close()
+        if not client_id:
+            return {"ok": False, "error": "Set the OAuth Client ID on this account first"}
+        try:
+            auth_url = email_oauth.begin_auth(account_id, client_id, tenant, login_hint=login_hint)
+        except Exception as e:
+            logger.warning("email oauth start failed: %s", e)
+            return {"ok": False, "error": str(e)}
+        return {"ok": True, "auth_url": auth_url}
+
+    @router.get("/oauth/callback")
+    async def email_oauth_callback(code: str = Query(None), state: str = Query(None), error: str = Query(None), error_description: str = Query(None)):
+        """OAuth redirect target. Exchanges the code for tokens, persists them,
+        and returns a tiny page that notifies the opener and closes itself.
+
+        Authenticated by the unguessable `state` (same model as the MCP OAuth
+        callback) — the code is bound to a server-side pending entry.
+        """
+        from fastapi.responses import HTMLResponse
+        from src import email_oauth
+
+        def _page(ok: bool, message: str) -> HTMLResponse:
+            status = "connected" if ok else "error"
+            safe = html.escape(message)
+            body = f"""<!doctype html><meta charset="utf-8"><title>Email sign-in</title>
+<body style="font-family:system-ui,sans-serif;padding:2rem;background:#1a1a1a;color:#eee">
+<p>{'✅' if ok else '⚠️'} {safe}</p>
+<p style="opacity:.6;font-size:13px">You can close this window.</p>
+<script>
+  try {{ if (window.opener) window.opener.postMessage({{type:'email-oauth',status:'{status}'}}, '*'); }} catch (e) {{}}
+  setTimeout(function() {{ try {{ window.close(); }} catch (e) {{}} }}, 1500);
+</script></body>"""
+            return HTMLResponse(body, status_code=200 if ok else 400)
+
+        if error:
+            return _page(False, f"Microsoft sign-in failed: {error_description or error}")
+        if not (code and state):
+            return _page(False, "Missing authorization code.")
+        try:
+            email_oauth.complete_auth(state, code)
+        except Exception as e:
+            logger.warning("email oauth callback failed: %s", e)
+            return _page(False, f"Could not complete sign-in: {e}")
+        return _page(True, "Microsoft account connected.")
 
     @router.post("/accounts")
     async def create_email_account(data: dict, owner: str = Depends(require_owner)):
@@ -2972,6 +3074,12 @@ def setup_email_routes():
         name = (data.get("name") or "").strip()
         if not name:
             return {"ok": False, "error": "name required"}
+        # OAuth2 accounts (e.g. Microsoft 365) authenticate with a token instead
+        # of a password, and use fixed provider IMAP/SMTP endpoints. Auto-fill
+        # those when the form left them blank so the user only supplies email +
+        # Client ID + Tenant. Tokens are attached later via /oauth/start.
+        _apply_oauth_account_defaults(data)
+        auth_type = "oauth2" if (data.get("auth_type") == "oauth2") else "basic"
         db = SessionLocal()
         try:
             row = EmailAccount(
@@ -2990,6 +3098,10 @@ def setup_email_routes():
                 smtp_user=(data.get("smtp_user") or "").strip(),
                 smtp_password=_enc(data.get("smtp_password") or ""),
                 from_address=(data.get("from_address") or "").strip(),
+                auth_type=auth_type,
+                oauth_provider=((data.get("oauth_provider") or "").strip() or None) if auth_type == "oauth2" else None,
+                oauth_tenant=((data.get("oauth_tenant") or "").strip() or None) if auth_type == "oauth2" else None,
+                oauth_client_id=((data.get("oauth_client_id") or "").strip() or None) if auth_type == "oauth2" else None,
                 # SECURITY: stamp the creator so all subsequent reads / mutations
                 # can filter by user. Without this every new account leaks to
                 # every other user.
@@ -3042,6 +3154,30 @@ def setup_email_routes():
                 row.imap_password = _enc(data["imap_password"])
             if data.get("smtp_password"):
                 row.smtp_password = _enc(data["smtp_password"])
+            # OAuth fields. Changing the client_id/tenant invalidates any stored
+            # tokens (they were issued for a different app), so clear them and
+            # force a fresh "Sign in with Microsoft".
+            if "auth_type" in data:
+                row.auth_type = "oauth2" if data.get("auth_type") == "oauth2" else "basic"
+            if (row.auth_type or "basic") == "oauth2":
+                for key in ("oauth_tenant", "oauth_client_id", "oauth_provider"):
+                    if key in data:
+                        new_val = (data.get(key) or "").strip() or None
+                        if key in ("oauth_tenant", "oauth_client_id") and new_val != getattr(row, key):
+                            row.oauth_tokens = None  # client changed → re-auth required
+                        setattr(row, key, new_val)
+                from src import email_oauth
+                if not (row.oauth_provider or "").strip():
+                    row.oauth_provider = email_oauth.PROVIDER_MICROSOFT
+                # Auto-fill provider endpoints when blank.
+                if not (row.imap_host or "").strip():
+                    row.imap_host, row.imap_port, row.imap_starttls = email_oauth.IMAP_HOST, email_oauth.IMAP_PORT, False
+                if not (row.smtp_host or "").strip():
+                    row.smtp_host, row.smtp_port, row.smtp_security = email_oauth.SMTP_HOST, email_oauth.SMTP_PORT, "starttls"
+                if not (row.imap_user or "").strip() and (row.from_address or "").strip():
+                    row.imap_user = row.from_address.strip()
+                if not (row.smtp_user or "").strip():
+                    row.smtp_user = (row.imap_user or "").strip()
             db.commit()
             return {"ok": True, "id": row.id}
         finally:

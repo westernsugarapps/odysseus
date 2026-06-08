@@ -123,7 +123,10 @@ services:
         fi
         exec /usr/local/searxng/entrypoint.sh
     ports:
-      - "127.0.0.1:8080:8080"
+      # Host-side bind/port only. The container keeps listening on 8080, which is
+      # how odysseus reaches it in-network (SEARXNG_INSTANCE=http://searxng:8080).
+      # Override SEARXNG_HOST_PORT in .env when 8080 is already taken on the host.
+      - "${SEARXNG_BIND:-127.0.0.1}:${SEARXNG_HOST_PORT:-8080}:8080"
     volumes:
       - searxng-data:/etc/searxng
       - ./config/searxng/settings.yml:/tmp/searxng-settings.yml.template:ro,z

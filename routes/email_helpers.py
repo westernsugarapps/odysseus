@@ -48,6 +48,21 @@ def _smtp_security_mode(cfg: dict) -> str:
     return "ssl"
 
 
+def _smtp_authenticate(smtp, cfg: dict, user: str, password: str) -> None:
+    """Authenticate an open SMTP connection per the account's auth mode.
+
+    OAuth2 → XOAUTH2 (smtplib base64-encodes the raw SASL string the auth
+    callback returns). Basic → LOGIN with username/password when both present.
+    """
+    if (cfg.get("auth_type") or "basic") == "oauth2":
+        from src.email_oauth import get_valid_access_token, xoauth2_string
+        token = get_valid_access_token(cfg["account_id"])
+        smtp.ehlo()
+        smtp.auth("XOAUTH2", lambda _challenge=None: xoauth2_string(user, token))
+    elif user and password:
+        smtp.login(user, password)
+
+
 def _send_smtp_message(cfg: dict, from_addr: str, recipients: list[str], message: str | bytes, timeout: int = 30) -> None:
     """Send through SMTP using the configured transport security mode."""
     host = cfg["smtp_host"]
@@ -58,16 +73,14 @@ def _send_smtp_message(cfg: dict, from_addr: str, recipients: list[str], message
 
     if security == "ssl":
         with smtplib.SMTP_SSL(host, port, timeout=timeout) as smtp:
-            if user and password:
-                smtp.login(user, password)
+            _smtp_authenticate(smtp, cfg, user, password)
             smtp.sendmail(from_addr, recipients, message)
         return
 
     with smtplib.SMTP(host, port, timeout=timeout) as smtp:
         if security == "starttls":
             smtp.starttls()
-        if user and password:
-            smtp.login(user, password)
+        _smtp_authenticate(smtp, cfg, user, password)
         smtp.sendmail(from_addr, recipients, message)
 
 
@@ -628,10 +641,16 @@ def _get_email_config(account_id: str | None = None, owner: str = "") -> dict:
                     "imap_password": _decrypt(row.imap_password or ""),
                     "imap_starttls": bool(row.imap_starttls),
                     "from_address": row.from_address or row.imap_user or "",
+                    "auth_type": (getattr(row, "auth_type", "") or "basic"),
+                    "oauth_provider": (getattr(row, "oauth_provider", "") or ""),
                 }
-                if not (cfg["smtp_host"] and cfg["smtp_user"] and cfg["smtp_password"]):
+                # OAuth2 accounts have no IMAP/SMTP password — credentials live
+                # in oauth_tokens — so the basic-auth "not configured" warnings
+                # below would be misleading. Only check passwords for basic auth.
+                _is_oauth = cfg["auth_type"] == "oauth2"
+                if not (cfg["smtp_host"] and cfg["smtp_user"] and (_is_oauth or cfg["smtp_password"])):
                     logger.warning(f"SMTP not configured for account {row.name!r}")
-                if not (cfg["imap_host"] and cfg["imap_user"] and cfg["imap_password"]):
+                if not (cfg["imap_host"] and cfg["imap_user"] and (_is_oauth or cfg["imap_password"])):
                     logger.warning(f"IMAP not configured for account {row.name!r}")
                 return cfg
         finally:
@@ -658,6 +677,9 @@ def _get_email_config(account_id: str | None = None, owner: str = "") -> dict:
         "imap_password": settings.get("imap_password", os.environ.get("IMAP_PASSWORD", "")),
         "imap_starttls": settings.get("imap_starttls", True),
         "from_address": settings.get("email_from", os.environ.get("EMAIL_FROM", "")),
+        # Legacy flat-config / env path predates OAuth — always basic auth.
+        "auth_type": "basic",
+        "oauth_provider": "",
     }
     if not (cfg["smtp_host"] and cfg["smtp_user"] and cfg["smtp_password"]):
         logger.warning("SMTP not configured — add an Email Account in Settings or set env vars")
@@ -738,7 +760,15 @@ def _imap_connect(account_id: str | None = None, owner: str = ""):
         starttls=bool(cfg.get("imap_starttls")),
         timeout=_IMAP_TIMEOUT_SECONDS,
     )
-    conn.login(cfg["imap_user"], cfg["imap_password"])
+    if (cfg.get("auth_type") or "basic") == "oauth2":
+        # XOAUTH2 modern auth (Microsoft 365, etc.). imaplib base64-encodes the
+        # bytes returned by the auth callback, so pass the raw SASL string.
+        from src.email_oauth import get_valid_access_token, xoauth2_string
+        token = get_valid_access_token(cfg["account_id"], owner=owner)
+        auth_bytes = xoauth2_string(cfg["imap_user"], token).encode("ascii")
+        conn.authenticate("XOAUTH2", lambda _challenge: auth_bytes)
+    else:
+        conn.login(cfg["imap_user"], cfg["imap_password"])
     return conn
 
 

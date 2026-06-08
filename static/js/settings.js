@@ -2271,7 +2271,7 @@ async function initReminderSettings() {
     const res = await fetch('/api/email/accounts', { credentials: 'same-origin' });
     if (res.ok) {
       const d = await res.json();
-      emailAccounts = (d.accounts || []).filter(a => a.smtp_host && a.smtp_user && a.has_smtp_password);
+      emailAccounts = (d.accounts || []).filter(a => a.smtp_host && a.smtp_user && (a.has_smtp_password || a.auth_type === 'oauth2'));
     }
   } catch (_) {}
   let smtpConfigured = emailAccounts.length > 0;
@@ -2375,7 +2375,7 @@ async function initReminderSettings() {
       const res = await fetch('/api/email/accounts', { credentials: 'same-origin' });
       if (res.ok) {
         const d = await res.json();
-        emailAccounts = (d.accounts || []).filter(a => a.smtp_host && a.smtp_user && a.has_smtp_password);
+        emailAccounts = (d.accounts || []).filter(a => a.smtp_host && a.smtp_user && (a.has_smtp_password || a.auth_type === 'oauth2'));
       }
     } catch (_) {}
     smtpConfigured = emailAccounts.length > 0;
@@ -2704,6 +2704,42 @@ async function initEmailAccountsSettings() {
     });
   }
 
+  // Open the Microsoft consent popup for an account and wait for the callback
+  // page to postMessage its result, then refresh the list / status.
+  async function startMsSignin(accountId, statusEl) {
+    if (!accountId) return;
+    if (statusEl) { statusEl.textContent = 'Opening Microsoft sign-in…'; statusEl.style.color = ''; }
+    let authUrl;
+    try {
+      const r = await fetch('/api/email/oauth/start', {
+        method: 'POST', credentials: 'same-origin',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ account_id: accountId }),
+      });
+      const d = await r.json();
+      if (!d.ok || !d.auth_url) {
+        if (statusEl) { statusEl.textContent = d.error || 'Could not start sign-in'; statusEl.style.color = 'var(--red)'; }
+        return;
+      }
+      authUrl = d.auth_url;
+    } catch (e) {
+      if (statusEl) { statusEl.textContent = 'Error: ' + e.message; statusEl.style.color = 'var(--red)'; }
+      return;
+    }
+    window.open(authUrl, 'ms-oauth', 'width=520,height=680');
+    const onMsg = (ev) => {
+      if (!ev.data || ev.data.type !== 'email-oauth') return;
+      window.removeEventListener('message', onMsg);
+      if (ev.data.status === 'connected') {
+        if (statusEl) { statusEl.textContent = '✅ Connected'; statusEl.style.color = 'var(--green,#50fa7b)'; }
+        renderList();
+      } else if (statusEl) {
+        statusEl.textContent = 'Sign-in failed'; statusEl.style.color = 'var(--red)';
+      }
+    };
+    window.addEventListener('message', onMsg);
+  }
+
   function showForm(existing) {
     const a = existing || {};
     const isEdit = !!existing;
@@ -2738,17 +2774,25 @@ async function initEmailAccountsSettings() {
         <div class="settings-row"><label class="settings-label">Provider${_hint('Pick a known provider to auto-fill the IMAP and SMTP host/port. Choose Custom to type your own.')}</label><select id="eaf-provider" class="settings-select"><option value="">Custom…</option>${_providerOptions}</select></div>
         <div class="settings-row"><label class="settings-label">Name${_hint('Optional label for this account (e.g. “Work” or “Personal”). Leave blank to use the email address.')}</label><input id="eaf-name" class="settings-input" placeholder="(optional — leave blank to use email)" value="${esc(a.name || '')}"></div>
         <div class="settings-row"><label class="settings-label">Email${_hint('Your email address. Used as the From: header on outgoing mail and as the display label when Name is blank.')}</label><input id="eaf-from" class="settings-input" placeholder="you@example.com" value="${esc(a.from_address || '')}"></div>
+        <div class="settings-row"><label class="settings-label">Authentication${_hint('Password = classic IMAP/SMTP login. Microsoft 365 = OAuth sign-in (required for Exchange Online / Outlook, which no longer accepts passwords). OAuth needs an Entra app Client ID + Tenant.')}</label><select id="eaf-auth-type" class="settings-select"><option value="basic">Password</option><option value="oauth2">Microsoft 365 (OAuth)</option></select></div>
+        <div class="settings-row eaf-oauth-only"><label class="settings-label">Client ID${_hint('Application (client) ID of the Entra app registration you created. Found on the app\\'s Overview page in the Azure portal.')}</label><input id="eaf-oauth-client-id" class="settings-input" placeholder="00000000-0000-0000-0000-000000000000" value="${esc(a.oauth_client_id || '')}"></div>
+        <div class="settings-row eaf-oauth-only"><label class="settings-label">Tenant${_hint('Directory (tenant) ID, or “common” for multi-tenant / personal Microsoft accounts, “organizations” for any work/school account.')}</label><input id="eaf-oauth-tenant" class="settings-input" placeholder="common" value="${esc(a.oauth_tenant || 'common')}"></div>
+        <div class="settings-row eaf-oauth-only" style="align-items:center">
+          <label class="settings-label">Microsoft sign-in${_hint('Opens a Microsoft consent window. Save the account first, then sign in to connect (and re-sign-in any time the connection is lost).')}</label>
+          <button class="admin-btn-sm" id="eaf-oauth-signin" type="button" style="font-size:10px">Sign in with Microsoft</button>
+          <span id="eaf-oauth-status" style="font-size:11px;margin-left:8px;opacity:0.8"></span>
+        </div>
         <div style="font-size:11px;font-weight:600;opacity:0.6;margin:6px 0 2px">IMAP (Receiving)</div>
         <div class="settings-row"><label class="settings-label">Host${_hint('Your IMAP server, e.g. imap.gmail.com, imap.migadu.com, a LAN host, or a Tailscale IP for Dovecot.')}</label><input id="eaf-imap-host" class="settings-input" value="${esc(a.imap_host || '')}"></div>
         <div class="settings-row"><label class="settings-label">Port${_hint('993 for IMAPS (most providers), 143 for plain or STARTTLS. Local servers often use a custom port like 31143.')}</label><input id="eaf-imap-port" class="settings-input" type="number" value="${esc(a.imap_port || 993)}" style="max-width:100px"></div>
         <div class="settings-row"><label class="settings-label">Username${_hint('Usually your full email address.')}</label><input id="eaf-imap-user" class="settings-input" value="${esc(a.imap_user || '')}"></div>
-        <div class="settings-row"><label class="settings-label">Password${_hint('Your IMAP login password. Use an app-specific password if your provider requires 2FA (Gmail, iCloud, etc.).')}</label><input id="eaf-imap-pass" class="settings-input" type="password" placeholder="${isEdit && a.has_imap_password ? '(unchanged)' : ''}"></div>
+        <div class="settings-row eaf-basic-only"><label class="settings-label">Password${_hint('Your IMAP login password. Use an app-specific password if your provider requires 2FA (Gmail, iCloud, etc.).')}</label><input id="eaf-imap-pass" class="settings-input" type="password" placeholder="${isEdit && a.has_imap_password ? '(unchanged)' : ''}"></div>
         <div class="settings-row"><label class="settings-label">STARTTLS${_hint('Turn ON for port 143/587 to upgrade plain to TLS. Turn OFF for port 993 (IMAPS — already encrypted) or a local server with no TLS configured.')}</label><label class="admin-switch"><input type="checkbox" id="eaf-imap-starttls" ${a.imap_starttls !== false ? 'checked' : ''}><span class="admin-slider"></span></label></div>
         <div style="font-size:11px;font-weight:600;opacity:0.6;margin:8px 0 2px">SMTP (Sending) <span style="font-weight:normal;opacity:0.7">— optional, leave blank for read-only</span></div>
         <div class="settings-row"><label class="settings-label">Host${_hint('Your outgoing-mail server, e.g. smtp.gmail.com, smtp.migadu.com. Leave blank to make this account read-only.')}</label><input id="eaf-smtp-host" class="settings-input" value="${esc(a.smtp_host || '')}"></div>
         <div class="settings-row"><label class="settings-label">Port${_hint('465 for SSL/SMTPS, 587 for STARTTLS. 25 is usually blocked by ISPs.')}</label><input id="eaf-smtp-port" class="settings-input" type="number" value="${esc(a.smtp_port || 465)}" style="max-width:100px"></div>
         <div class="settings-row"><label class="settings-label">Security${_hint('SSL for port 465, STARTTLS for port 587, or None for local SMTP bridges such as Proton Mail Bridge.')}</label><select id="eaf-smtp-security" class="settings-select"><option value="ssl">SSL</option><option value="starttls">STARTTLS</option><option value="none">None</option></select></div>
-        <div class="settings-row"><label class="settings-label">Same as IMAP${_hint('Use the IMAP username and password for SMTP too (this is right for almost every provider). Turn off to enter separate SMTP credentials.')}</label><label class="admin-switch"><input type="checkbox" id="eaf-smtp-same" ${(!isEdit || (a.smtp_user && a.imap_user && a.smtp_user === a.imap_user)) ? 'checked' : ''}><span class="admin-slider"></span></label></div>
+        <div class="settings-row eaf-basic-only"><label class="settings-label">Same as IMAP${_hint('Use the IMAP username and password for SMTP too (this is right for almost every provider). Turn off to enter separate SMTP credentials.')}</label><label class="admin-switch"><input type="checkbox" id="eaf-smtp-same" ${(!isEdit || (a.smtp_user && a.imap_user && a.smtp_user === a.imap_user)) ? 'checked' : ''}><span class="admin-slider"></span></label></div>
         <div class="settings-row eaf-smtp-creds"><label class="settings-label">Username${_hint('Usually the same as your IMAP username (your email address).')}</label><input id="eaf-smtp-user" class="settings-input" value="${esc(a.smtp_user || '')}"></div>
         <div class="settings-row eaf-smtp-creds"><label class="settings-label">Password${_hint('Your SMTP password — often the same as your IMAP password.')}</label><input id="eaf-smtp-pass" class="settings-input" type="password" placeholder="${isEdit && a.has_smtp_password ? '(unchanged)' : ''}"></div>
         <div class="settings-row" style="margin-top:10px;align-items:center;">
@@ -2778,16 +2822,67 @@ async function initEmailAccountsSettings() {
     });
     el('eaf-smtp-security').value = _smtpSecurity(a);
 
-    // "Same as IMAP" toggle — hide the SMTP creds rows when on. The save
-    // handler copies the IMAP user/password into SMTP at submit time.
+    // Authentication mode (basic password vs Microsoft 365 OAuth). OAuth mode
+    // hides password/SMTP-cred rows, reveals Client ID/Tenant + sign-in, and
+    // auto-fills the Outlook IMAP/SMTP endpoints when host fields are blank.
+    const _isOauth = () => el('eaf-auth-type').value === 'oauth2';
+    const _fillOutlookDefaults = () => {
+      if (!el('eaf-imap-host').value.trim()) {
+        el('eaf-imap-host').value = 'outlook.office365.com';
+        el('eaf-imap-port').value = 993;
+        el('eaf-imap-starttls').checked = false;
+      }
+      if (!el('eaf-smtp-host').value.trim()) {
+        el('eaf-smtp-host').value = 'smtp.office365.com';
+        el('eaf-smtp-port').value = 587;
+        el('eaf-smtp-security').value = 'starttls';
+      }
+    };
+    // "Same as IMAP" toggle — hide the SMTP creds rows when on (or in OAuth
+    // mode, where there is no password). The save handler copies the IMAP
+    // user/password into SMTP at submit time.
     const _syncSmtpSame = () => {
-      const same = el('eaf-smtp-same').checked;
+      const same = el('eaf-smtp-same').checked || _isOauth();
       formEl.querySelectorAll('.eaf-smtp-creds').forEach(r => {
         r.style.display = same ? 'none' : '';
       });
     };
+    const _syncAuthMode = () => {
+      const oauth = _isOauth();
+      formEl.querySelectorAll('.eaf-oauth-only').forEach(r => { r.style.display = oauth ? '' : 'none'; });
+      formEl.querySelectorAll('.eaf-basic-only').forEach(r => { r.style.display = oauth ? 'none' : ''; });
+      if (oauth) _fillOutlookDefaults();
+      _syncSmtpSame();
+      _refreshOauthStatus();
+    };
+    const _refreshOauthStatus = () => {
+      const statusEl = el('eaf-oauth-status');
+      const btn = el('eaf-oauth-signin');
+      if (!statusEl || !btn) return;
+      if (!isEdit) {
+        statusEl.textContent = 'Save the account, then sign in.';
+        statusEl.style.color = '';
+        btn.disabled = true;
+      } else if (a.oauth_connected) {
+        statusEl.textContent = '✅ Connected';
+        statusEl.style.color = 'var(--green,#50fa7b)';
+        btn.disabled = false;
+        btn.textContent = 'Re-sign in';
+      } else {
+        statusEl.textContent = 'Not connected';
+        statusEl.style.color = 'var(--red)';
+        btn.disabled = false;
+      }
+    };
+    el('eaf-auth-type').value = (a.auth_type === 'oauth2') ? 'oauth2' : 'basic';
+    el('eaf-auth-type').addEventListener('change', _syncAuthMode);
     el('eaf-smtp-same').addEventListener('change', _syncSmtpSame);
-    _syncSmtpSame();
+
+    // Sign in with Microsoft — opens the consent popup and waits for the
+    // callback page to postMessage success, then refreshes connected status.
+    el('eaf-oauth-signin').addEventListener('click', () => startMsSignin(a.id, el('eaf-oauth-status')));
+
+    _syncAuthMode();
 
     el('eaf-cancel').addEventListener('click', () => { formEl.style.display = 'none'; });
     el('eaf-save').addEventListener('click', async () => {
@@ -2802,14 +2897,25 @@ async function initEmailAccountsSettings() {
         smtp_port: parseInt(el('eaf-smtp-port').value) || 465,
         smtp_security: el('eaf-smtp-security').value,
         smtp_user: el('eaf-smtp-user').value.trim(),
+        auth_type: el('eaf-auth-type').value === 'oauth2' ? 'oauth2' : 'basic',
       };
-      if (el('eaf-imap-pass').value) body.imap_password = el('eaf-imap-pass').value;
-      if (el('eaf-smtp-pass').value) body.smtp_password = el('eaf-smtp-pass').value;
+      const oauth = body.auth_type === 'oauth2';
+      if (oauth) {
+        body.oauth_provider = 'microsoft';
+        body.oauth_client_id = el('eaf-oauth-client-id').value.trim();
+        body.oauth_tenant = el('eaf-oauth-tenant').value.trim() || 'common';
+        if (!body.oauth_client_id) { el('eaf-msg').textContent = 'Client ID is required for Microsoft 365'; el('eaf-msg').style.color = 'var(--red)'; return; }
+        // OAuth has no IMAP/SMTP password; default the username to the email.
+        if (!body.imap_user) body.imap_user = body.from_address;
+        body.smtp_user = body.imap_user;
+      }
+      if (!oauth && el('eaf-imap-pass').value) body.imap_password = el('eaf-imap-pass').value;
+      if (!oauth && el('eaf-smtp-pass').value) body.smtp_password = el('eaf-smtp-pass').value;
       // "Same as IMAP" toggle — copy IMAP username/password into SMTP at
       // save time, so the hidden SMTP-creds rows don't matter. We only
       // mirror the password if the user actually typed an IMAP one
       // (otherwise SMTP keeps whatever it already had on the server).
-      if (el('eaf-smtp-same').checked) {
+      if (!oauth && el('eaf-smtp-same').checked) {
         body.smtp_user = body.imap_user;
         if (body.imap_password) body.smtp_password = body.imap_password;
       }
@@ -2830,7 +2936,18 @@ async function initEmailAccountsSettings() {
         if (d.ok || d.id) {
           el('eaf-msg').textContent = 'Saved';
           el('eaf-msg').style.color = 'var(--green,#50fa7b)';
-          setTimeout(() => { formEl.style.display = 'none'; renderList(); }, 400);
+          const savedId = isEdit ? a.id : d.id;
+          // For OAuth accounts, kick off Microsoft sign-in right after save
+          // when not yet connected (or the client/tenant just changed). The
+          // popup result refreshes the list; keep the form open meanwhile.
+          const clientChanged = isEdit && (body.oauth_client_id !== (a.oauth_client_id || '') || body.oauth_tenant !== (a.oauth_tenant || 'common'));
+          if (oauth && (!isEdit || !a.oauth_connected || clientChanged)) {
+            a.id = savedId;  // so the in-form sign-in button works too
+            startMsSignin(savedId, el('eaf-oauth-status'));
+            renderList();
+          } else {
+            setTimeout(() => { formEl.style.display = 'none'; renderList(); }, 400);
+          }
         } else {
           el('eaf-msg').textContent = d.error || 'Save failed';
           el('eaf-msg').style.color = 'var(--red)';
