@@ -34,6 +34,11 @@ OPENAI_COMPAT_PATH = "/v1/chat/completions"
 DEFAULT_HOST = os.getenv("LLM_HOST", "localhost")
 LLM_HOSTS = [h.strip() for h in os.getenv("LLM_HOSTS", "").split(",") if h.strip()]
 OPENAI_API_KEY = os.getenv("OPENAI_API_KEY")
+# Anthropic native API. When set, an Anthropic model endpoint is auto-seeded at
+# startup (see src/anthropic_seed.py) and adopted as the default chat model if
+# none is configured. ANTHROPIC_BASE_URL/ANTHROPIC_MODEL are read directly by
+# that module so a gateway URL or preferred Claude model can be overridden.
+ANTHROPIC_API_KEY = os.getenv("ANTHROPIC_API_KEY")
 SEARXNG_INSTANCE = os.getenv("SEARXNG_INSTANCE", "http://localhost:8080")
 
 
